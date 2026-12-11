@@ -1,7 +1,7 @@
 import {shift as shiftDay,range as dayRange,monthBounds,daily as dailyMetrics,totals as dailyTotals} from './daily-model.js';
 const $=id=>document.getElementById(id),esc=s=>String(s??'').replace(/[&<>"']/g,x=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[x]));
 const num=n=>Number(n||0).toLocaleString('pt-BR'),brl=n=>Number(n||0).toLocaleString('pt-BR',{style:'currency',currency:'BRL'}),pct=(a,b)=>b?(a/b*100).toLocaleString('pt-BR',{minimumFractionDigits:1,maximumFractionDigits:1})+'%':'—',today=()=>new Date().toLocaleDateString('sv-SE',{timeZone:'America/Sao_Paulo'}),sum=(a,k)=>a.reduce((s,r)=>s+(Number(r[k])||0),0),colors=['#334873','#0b91c6','#9bb64f','#ef8331','#e94b35','#8193a5'];
-let rows=[],tab='overview',loaded=false,busy=false,const keys=['consultant','hotel','segment','room','origin','category','confirmation','presence'];
+let rows=[],tab='overview',loaded=false,busy=false;const keys=['consultant','hotel','segment','room','origin','category','confirmation','presence'];
 function setOptions(){for(const k of keys){let el=$(k),old=el.value;el.innerHTML='<option value="">Todos</option>'+[...new Set(rows.map(r=>r[k]))].sort().map(x=>'<option value="'+esc(x)+'">'+esc(x)+'</option>').join('');el.value=old&&[...el.options].some(o=>o.value===old)?old:''}}
 function setDates(){const d=rows.flatMap(r=>[r.ag,r.ap]).filter(Boolean).sort();$('start').value=d[0]||today();$('end').value=d.at(-1)||today()}
 function filt(){let a=$('start').value||'0001-01-01',b=$('end').value||'9999-12-31',cut=today(),base=rows.filter(r=>keys.every(k=>!$(k).value||r[k]===$(k).value)),within=d=>d&&d>=a&&d<=b;return{base,agenda:base.filter(r=>within(r.ap)),prod:base.filter(r=>within(r.ag)),cut,a,b}}
