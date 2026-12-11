@@ -1,0 +1,15 @@
+import {range,monthBounds,shift,daily,totals} from './daily-model.js';
+export const measures=[
+{key:'prod',name:'Agendamentos criados',basis:'Data A',kind:'count'},
+{key:'present',name:'Comparecimentos',basis:'Data Z/AL + AC',kind:'count'},
+{key:'sales',name:'Vendas efetivas',basis:'Data AK + AE',kind:'count'},
+{key:'vgv',name:'VGV comercializado',basis:'Data AK + AG',kind:'money'},
+{key:'paid',name:'Valor pago registrado',basis:'Data AK + AH',kind:'money'},
+{key:'presenceRate',name:'Taxa de comparecimento',basis:'Presentes / agenda até hoje',kind:'rate'},
+{key:'conversionRate',name:'Conversão dos presentes',basis:'Vendas da agenda / presentes',kind:'rate'},
+{key:'lossRate',name:'Limite de perdas',basis:'Desistências + no-show / agenda até hoje',kind:'limit'}];
+export function monthActual(rows,month,now){const [start,end]=monthBounds(month+'-01');const elapsedEnd=now<end?now:end,elapsed=elapsedEnd<start?0:range(start,elapsedEnd).length,days=range(start,end).length;const series=range(start,end).map(d=>daily(rows,d,now)),t=totals(series),due=t.agenda-t.future;const ratio=(a,b)=>b?100*a/b:null;return {...t,presenceRate:ratio(t.present,due),conversionRate:ratio(t.converted,t.present),lossRate:ratio(t.desist+t.no,due),due,start,end,elapsed,days,remaining:days-elapsed,series,closed:now>end,future:now<start}}
+export function assess(value,target,m,ctx){const defined=Number.isFinite(target)&&target>0;const actual=Number.isFinite(value)?value:null,rate=m.kind==='rate'||m.kind==='limit',limit=m.kind==='limit',elapsed=ctx.elapsed,days=ctx.days,remaining=ctx.remaining;const progress=defined&&actual!==null?(limit?(actual===0?100:Math.min(100,100*target/actual)):actual/target*100):null;const expected=defined?(rate?target:target*elapsed/days):null;const forecast=actual===null||!elapsed?null:rate?actual:actual/elapsed*days;const achieved=defined&&actual!==null&&(limit?actual<=target:actual>=target);
+const status=!defined?'Sem meta':ctx.future?'Futuro':actual===null?'Sem base':ctx.closed?(achieved?'Atingida':'Não atingida'):limit?(achieved?'Dentro do limite':'Acima do limite'):achieved?'Atingida':actual>=expected?'No ritmo':'Abaixo do ritmo';
+return {defined,actual,target,progress,expected,forecast,achieved,status,missing:defined&&actual!==null?Math.max(0,limit?actual-target:target-actual):null,variance:defined&&actual!==null?(limit?target-actual:actual-target):null,pace:defined&&actual!==null&&!rate&&remaining?Math.max(0,target-actual)/remaining:null}}
+export function cleanGoals(x){let out={};if(!x||typeof x!=='object'||Array.isArray(x))return out;for(const [month,scopes] of Object.entries(x)){if(!/^\d{4}-(0[1-9]|1[0-2])$/.test(month)||!scopes||typeof scopes!=='object')continue;out[month]={};for(const [scope,values] of Object.entries(scopes)){if(!/^(team|consultant:[^<>]{1,80}|hotel:[^<>]{1,80})$/.test(scope)||!values||typeof values!=='object')continue;let v={};for(const m of measures){let n=values[m.key];if(typeof n==='number'&&Number.isFinite(n)&&n>0&&n<1e12&&(!['rate','limit'].includes(m.kind)||n<=100))v[m.key]=n}if(Object.keys(v).length)out[month][scope]=v}}return out}
