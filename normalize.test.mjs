@@ -3,3 +3,8 @@ test('dates',()=>{assert.equal(date(46367),'2026-12-11');assert.equal(date('11/1
 test('currency',()=>assert.equal(money('R$ 58.990,00'),58990));
 test('gift',()=>{assert.equal(gift('DIÁRIAS DE RETORNO').units,null);assert.equal(gift('2 JANTARES + 1 CHD').units,3)});
 test('status',()=>{let r=normalize([46367,'','OPERADOR','','SIM','SR TITULO'],[],['HOTEL','11/12/2026 - 09:00','OK','SEM BRINDE','COMPARECERAM','SALA','CONVERTIDO / PRODUTO','PRODUTO',1000,100],2);assert.equal(r.presence,'COMPARECEU');assert.equal(r.sold,true);assert.equal(r.vgv,1000)});
+
+import {parseCsv,verifyHeader} from './csv.mjs';
+test('CSV quoted values',()=>assert.deepEqual(parseCsv('A,B\r\n"12,50","a\n""b"""\r\n'),[['A','B'],['12,50','a\n"b"']]));
+test('CSV validates source schema',()=>{let h=Array(38).fill('');Object.assign(h,{0:'DATA DO ATENDIMENTO',25:'HORÁRIO APRESENTAÇÃO',27:'BRINDE OFERTADO',28:'STATUS DE PRESENÇA',30:'STATUS DE VENDAS',37:'DATA DA APRESENTAÇÃO'});assert.deepEqual(verifyHeader([h,['test']]),[['test']]);assert.throws(()=>verifyHeader([['wrong']]))});
+test('currency text with decimal point',()=>assert.equal(money('605.25'),605.25));
