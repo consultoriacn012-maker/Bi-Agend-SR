@@ -1,3 +1,3 @@
 # Lagoa BI — Inteligência Comercial SR
 
-Dashboard gerencial com leitura autenticada e somente leitura do Google Sheets. Nenhum dado operacional ou segredo deve ser versionado. Configure SHEET_ID, SHEET_TAB, BI_USER, BI_PASSWORD e GOOGLE_SERVICE_ACCOUNT_JSON exclusivamente no ambiente privado do Render. Atualização automática enquanto o painel estiver aberto.
+Aplicação de leitura autenticada do Google Sheets, com cache de 30 segundos. Configure no Render SHEET_ID, SHEET_TAB, BI_USER, BI_PASSWORD (mínimo 12 caracteres), GOOGLE_SERVICE_ACCOUNT_JSON. Compartilhe a planilha apenas como leitor com o client_email da conta de serviço. Não versionar dados ou credenciais. O serviço não exibe dados sem autenticação. /health verifica o servidor, não a conexão com a planilha.
