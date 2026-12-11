@@ -11,10 +11,6 @@ services:
         sync: false
       - key: SHEET_TAB
         value: AGENDAMENTO AH
-      - key: BI_USER
-        sync: false
-      - key: BI_PASSWORD
-        sync: false
       - key: GOOGLE_SERVICE_ACCOUNT_JSON
         sync: false
       - key: CACHE_SECONDS

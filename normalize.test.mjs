@@ -8,3 +8,6 @@ import {parseCsv,verifyHeader} from './csv.mjs';
 test('CSV quoted values',()=>assert.deepEqual(parseCsv('A,B\r\n"12,50","a\n""b"""\r\n'),[['A','B'],['12,50','a\n"b"']]));
 test('CSV validates source schema',()=>{let h=Array(38).fill('');Object.assign(h,{0:'DATA DO ATENDIMENTO',25:'HORÁRIO APRESENTAÇÃO',27:'BRINDE OFERTADO',28:'STATUS DE PRESENÇA',30:'STATUS DE VENDAS',37:'DATA DA APRESENTAÇÃO'});assert.deepEqual(verifyHeader([h,['test']]),[['test']]);assert.throws(()=>verifyHeader([['wrong']]))});
 test('currency text with decimal point',()=>assert.equal(money('605.25'),605.25));
+
+import {publicRecord} from './public-record.mjs';
+test('public projection removes row reference and suppresses unknown free text',()=>{const x=publicRecord({row:15,consultant:'NOME CLIENTE',origin:'OBSERVAÇÃO LIVRE',sold:true,result:'CONVERTIDO / NOME',hotel:'LAGOA JARDINS'});assert.equal(x.row,undefined);assert.equal(x.consultant,'OUTROS / REVISAR');assert.equal(x.origin,'OUTROS / REVISAR');assert.equal(x.result,'CONVERTIDO');assert.equal(x.hotel,'LAGOA JARDINS')});

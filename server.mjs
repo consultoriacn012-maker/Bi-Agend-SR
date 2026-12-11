@@ -1,9 +1,10 @@
 import http from 'node:http';
-import {createSign,timingSafeEqual} from 'node:crypto';
+import {createSign} from 'node:crypto';
 import {readFile} from 'node:fs/promises';
 import {normalize} from './normalize.mjs';
+import {publicRecord} from './public-record.mjs';
 import {parseCsv,verifyHeader} from './csv.mjs';
-const sheet=process.env.SHEET_ID,tab=process.env.SHEET_TAB||'AGENDAMENTO AH',username=process.env.BI_USER,password=process.env.BI_PASSWORD;
+const sheet=process.env.SHEET_ID,tab=process.env.SHEET_TAB||'AGENDAMENTO AH';
 const ttl=Math.max(15000,Number(process.env.CACHE_SECONDS||30)*1000);
 let token,tokenUntil=0,snapshot,pending;
 const b64=x=>Buffer.from(JSON.stringify(x)).toString('base64url');
@@ -16,13 +17,10 @@ const candidates=Array.isArray(x)?[['root',x]]:x&&typeof x==='object'?Object.ent
 for(const [k,a] of candidates){let first=a[0];let shape=Array.isArray(first)?'array '+first.length+' colunas':first&&typeof first==='object'?'objeto '+Object.keys(first).length+' campos':typeof first;let compatible=false;try{verifyHeader(a);compatible=true}catch{}console.info('Apps Script probe: '+(k==='root'?'raiz':/^[A-Za-z_][A-Za-z0-9_]{0,40}$/.test(k)?k:'lista')+'; '+a.length+' itens; '+shape+'; cabeçalho compatível '+compatible)}if(!candidates.length)console.info('Apps Script probe: JSON sem lista de registros');
 }catch(e){console.warn('Apps Script probe: '+(e.name==='TimeoutError'?'timeout':'falha de conexão/validação'))}}
 
-function authorized(req){if(!username||!password||password.length<12)return false;let raw=req.headers.authorization||'';if(!raw.startsWith('Basic '))return false;try{const a=Buffer.from(raw.slice(6),'base64'),b=Buffer.from(username+':'+password);return a.length===b.length&&timingSafeEqual(a,b)}catch{return false}}
 const assets={'/':['index.html','text/html; charset=utf-8'],'/app.js':['app.js','text/javascript; charset=utf-8'],'/style.css':['style.css','text/css; charset=utf-8'],'/logo.webp':['logo.webp','image/webp']};
 http.createServer(async(req,res)=>{res.setHeader('Cache-Control','no-store');res.setHeader('X-Content-Type-Options','nosniff');res.setHeader('X-Frame-Options','DENY');res.setHeader('Referrer-Policy','no-referrer');res.setHeader('Content-Security-Policy',"default-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self'; img-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'");
-const u=new URL(req.url,'http://localhost');if(u.pathname==='/health'){res.writeHead(200,{'content-type':'application/json'});return res.end('{"ok":true}')}
-if(!username||!password||password.length<12){res.writeHead(503,{'content-type':'text/plain; charset=utf-8'});return res.end('Lagoa BI SR | aguardando configuração segura de acesso no Render.')}
-if(!authorized(req)){res.writeHead(401,{'WWW-Authenticate':'Basic realm="Lagoa BI SR", charset="UTF-8"','content-type':'text/plain; charset=utf-8'});return res.end('Acesso restrito à gestão.')}
+res.setHeader('X-Robots-Tag','noindex, nofollow, noarchive');const u=new URL(req.url,'http://localhost');if(u.pathname==='/robots.txt'){res.writeHead(200,{'content-type':'text/plain'});return res.end('User-agent: *\nDisallow: /\n')}if(u.pathname==='/health'){res.writeHead(200,{'content-type':'application/json'});return res.end('{"ok":true}')}
 if(req.method!=='GET'){res.writeHead(405);return res.end()}
-if(u.pathname==='/api/data'){res.setHeader('content-type','application/json; charset=utf-8');try{return res.end(JSON.stringify({...await load(),stale:false,refreshSeconds:Math.ceil(ttl/1000)}))}catch(e){console.error('Falha de sincronização:',e.message);if(snapshot)return res.end(JSON.stringify({...snapshot,stale:true,refreshSeconds:Math.ceil(ttl/1000)}));res.writeHead(503);return res.end(JSON.stringify({error:'Fonte indisponível. Confira o acesso de leitura da planilha e a configuração da fonte.'}))}}
+if(u.pathname==='/api/data'){res.setHeader('content-type','application/json; charset=utf-8');try{const data=await load();return res.end(JSON.stringify({time:data.time,rows:data.rows.map(publicRecord),stale:false,refreshSeconds:Math.ceil(ttl/1000)}))}catch(e){console.error('Falha de sincronização:',e.message);if(snapshot)return res.end(JSON.stringify({time:snapshot.time,rows:snapshot.rows.map(publicRecord),stale:true,refreshSeconds:Math.ceil(ttl/1000)}));res.writeHead(503);return res.end(JSON.stringify({error:'Fonte indisponível. Confira o acesso de leitura da planilha e a configuração da fonte.'}))}}
 const f=assets[u.pathname];if(!f){res.writeHead(404);return res.end('Não encontrado')}try{const b=await readFile(new URL('./public/'+f[0],import.meta.url));res.writeHead(200,{'content-type':f[1]});res.end(b)}catch{res.writeHead(404);res.end()}
-}).listen(Number(process.env.PORT||10000),'0.0.0.0',()=>{if(username&&password&&password.length>=12)load().catch(e=>console.error('Validação inicial da fonte:',e.message));probeScript()});
+}).listen(Number(process.env.PORT||10000),'0.0.0.0',()=>{load().catch(e=>console.error('Validação inicial da fonte:',e.message))});
