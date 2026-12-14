@@ -1,4 +1,4 @@
-import os, csv, io, json, base64, time, urllib.request, urllib.parse, threading
+import os, csv, io, json, base64, hmac, hashlib, uuid, re, time, urllib.request, urllib.parse, threading
 from datetime import datetime, date
 from zoneinfo import ZoneInfo
 from collections import Counter
@@ -38,33 +38,142 @@ def parse_date(x):
         except ValueError: pass
     raise ValueError("Data inválida")
 
-def normalize(rows):
-    header = next((i for i,r in enumerate(rows[:10]) if len(r)>=5 and str(r[1]).strip().upper()=="CHECK-IN" and str(r[2]).strip().upper()=="CHECK-OUT" and str(r[3]).strip().upper()=="HOTEL" and str(r[4]).strip().upper()=="STATUS"),None)
-    if header is None: raise ValueError("Cabeçalho inesperado")
-    counts=Counter()
-    invalid=0
-    for raw in rows[header+1:]:
-        a,b,c,d,e=(list(raw)+[""]*5)[:5]
-        if not str(a).strip() or str(e).strip(): continue
-        try:
-            start,end=parse_date(b),parse_date(c)
-            hotel=str(d).strip().upper()
-            if end<=start or hotel not in ("LAGOA JARDINS","LAGOA ECO TOWERS"): raise ValueError()
-            counts[(start.isoformat(),end.isoformat(),hotel,(end-start).days)]+=1
-        except ValueError: invalid+=1
-    return {"updatedAt":datetime.now(TZ).isoformat(),"invalid":invalid,"rows":[{"checkIn":a,"checkOut":b,"hotel":c,"nights":d,"quantity":q} for (a,b,c,d),q in sorted(counts.items())]}
 
-def load():
+API_URL=os.environ.get("REQUESTS_API_URL","")
+API_KEY=os.environ.get("REQUESTS_API_KEY","")
+ADMIN_PASSWORD=os.environ.get("ADMIN_PASSWORD","")
+ADMIN_USER="gestor"
+SOURCE_CACHE={"at":0,"slots":None,"invalid":0}
+API_LOCK=threading.RLock()
+UUID_RE=re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
+class AppError(Exception):
+    def __init__(self,status,message): self.status=status; self.message=message
+
+def api(action,**params):
+    if not API_URL or not API_KEY: raise AppError(503,"Módulo de solicitações indisponível.")
+    req=urllib.request.Request(API_URL,data=json.dumps(dict(action=action,**params)).encode(),headers={"Content-Type":"application/json","x-lagoa-key":API_KEY},method="POST")
+    try:
+        with urllib.request.urlopen(req,timeout=12) as r: return json.loads(r.read(8_000_000))
+    except urllib.error.HTTPError as e:
+        if e.code==409: raise AppError(409,"A unidade ou solicitação já foi alterada. Atualize e tente novamente.")
+        raise AppError(503,"Não foi possível acessar o banco de solicitações.")
+    except Exception: raise AppError(503,"Não foi possível acessar o banco de solicitações.")
+
+def slots(force=False):
     with LOCK:
         now=time.monotonic()
-        if CACHE["data"] is not None and now-CACHE["at"]<8: return CACHE["data"]
-        result=normalize(source_rows())
-        CACHE.update(at=time.monotonic(),data=result)
-        return result
+        if not force and SOURCE_CACHE["slots"] is not None and now-SOURCE_CACHE["at"]<8:
+            return SOURCE_CACHE["slots"],SOURCE_CACHE["invalid"]
+        rows=source_rows()
+        header=next((i for i,r in enumerate(rows[:10]) if len(r)>=5 and [str(x).strip().upper() for x in r[1:5]]==["CHECK-IN","CHECK-OUT","HOTEL","STATUS"]),None)
+        if header is None: raise ValueError("Cabeçalho inesperado")
+        out={}; invalid=0
+        for raw in rows[header+1:]:
+            a,b,c,d,e=(list(raw)+[""]*5)[:5]
+            a=str(a).strip(); e=str(e).strip()
+            if not a: continue
+            try:
+                start,end=parse_date(b),parse_date(c)
+                hotel=str(d).strip().upper()
+                if end<=start or hotel not in ("LAGOA JARDINS","LAGOA ECO TOWERS"): raise ValueError()
+                key=hmac.new(API_KEY.encode(),json.dumps([a,start.isoformat(),end.isoformat(),hotel],ensure_ascii=False,separators=(",",":")).encode(),hashlib.sha256).hexdigest()
+                # Conflicting duplicate source rows are conservatively treated as occupied.
+                available=not e and (key not in out or out[key]["available"])
+                out[key]={"localizer":a,"checkIn":start.isoformat(),"checkOut":end.isoformat(),"hotel":hotel,"nights":(end-start).days,"available":available}
+            except ValueError:
+                if not e: invalid+=1
+        SOURCE_CACHE.update(at=time.monotonic(),slots=out,invalid=invalid)
+        return out,invalid
+
+def active_requests(): return api("list",active=True)["rows"]
+
+def availability():
+    source,invalid=slots()
+    requests=active_requests()
+    approved={r["slot_key"] for r in requests if r["status"]=="approved"}
+    pending={r["slot_key"] for r in requests if r["status"]=="pending"}
+    grouped={}
+    for key,s in source.items():
+        if not s["available"] or key in approved: continue
+        group=(s["checkIn"],s["checkOut"],s["hotel"],s["nights"])
+        if group not in grouped: grouped[group]=[0,0]
+        grouped[group][0]+=1
+        if key in pending: grouped[group][1]+=1
+    return {"updatedAt":datetime.now(TZ).isoformat(),"invalid":invalid,"rows":[{"checkIn":a,"checkOut":b,"hotel":c,"nights":d,"quantity":v[0],"pending":v[1],"requestable":v[0]-v[1]} for (a,b,c,d),v in sorted(grouped.items())]}
+
+def public_receipt(row):
+    return {"ticket":row["id"],"status":row["status"],"hotel":row["hotel"],"checkIn":row["check_in"],"checkOut":row["check_out"],"createdAt":row["created_at"]}
+
+def submit(b):
+    name=" ".join(str(b.get("operator","")).split())
+    a,bdate,hotel=b.get("checkIn"),b.get("checkOut"),b.get("hotel")
+    ticket=str(b.get("ticket","")).lower()
+    if not 2<=len(name)<=100 or not UUID_RE.fullmatch(ticket): raise AppError(400,"Digite seu nome completo e tente novamente.")
+    if hotel not in ("LAGOA JARDINS","LAGOA ECO TOWERS") or not isinstance(a,str) or not isinstance(bdate,str): raise AppError(400,"Selecione um período válido.")
+    try:
+        if date.fromisoformat(a)<datetime.now(TZ).date() or date.fromisoformat(bdate)<=date.fromisoformat(a): raise ValueError()
+    except ValueError: raise AppError(400,"Selecione um período futuro válido.")
+    with API_LOCK:
+        current=active_requests()
+        existing=next((r for r in current if r["id"]==ticket),None)
+        if existing and existing["operator_name"]==name and (existing["check_in"],existing["check_out"],existing["hotel"])==(a,bdate,hotel):
+            return public_receipt(existing)
+        if any(r["status"]=="pending" and r["operator_name"].casefold()==name.casefold() and (r["check_in"],r["check_out"],r["hotel"])==(a,bdate,hotel) for r in current):
+            raise AppError(409,"Já existe uma solicitação pendente para seu nome neste período.")
+        source,_=slots(force=True)
+        used={r["slot_key"] for r in current}
+        keys=[k for k,s in source.items() if k not in used and s["available"] and (s["checkIn"],s["checkOut"],s["hotel"])==(a,bdate,hotel)]
+        if not keys: raise AppError(409,"Todas as unidades deste período já estão solicitadas ou indisponíveis.")
+        created=api("create",row={"id":ticket,"slot_key":keys[0],"operator_name":name,"hotel":hotel,"check_in":a,"check_out":bdate})["row"]
+        return public_receipt(created)
+
+def admin_list():
+    requests=api("list",active=False)["rows"]
+    source_ok=True
+    try: source,_=slots(force=True)
+    except Exception: source={};source_ok=False
+    return {"sourceOk":source_ok,"rows":[{k:v for k,v in r.items() if k!="slot_key"}|{"localizer":source.get(r["slot_key"],{}).get("localizer"),"sourceAvailable":source.get(r["slot_key"],{}).get("available"),"sourceFound":r["slot_key"] in source} for r in requests]}
+
+def admin_decide(b):
+    ticket=str(b.get("ticket","")).lower(); status=b.get("status"); reason=str(b.get("reason","")).strip()
+    if not UUID_RE.fullmatch(ticket) or status not in ("approved","rejected","released") or len(reason)>500 or (status in ("rejected","released") and not reason):
+        raise AppError(400,"Informe uma decisão válida e a justificativa quando obrigatória.")
+    with API_LOCK:
+        current=active_requests()
+        row=next((r for r in current if r["id"]==ticket),None)
+        if not row or row["status"]!=("approved" if status=="released" else "pending"): raise AppError(409,"Solicitação já analisada. Atualize.")
+        if status=="approved":
+            source,_=slots(force=True)
+            slot=source.get(row["slot_key"])
+            if not slot: raise AppError(409,"O localizador não foi encontrado na planilha. Confira a origem antes de decidir.")
+            if date.fromisoformat(row["check_in"])<datetime.now(TZ).date(): raise AppError(409,"A data de entrada já passou.")
+            if not slot["available"] and b.get("confirmSource") is not True: raise AppError(409,"O localizador já está preenchido na origem. Confirme na gestão se pertence a esta solicitação.")
+        updated=api("decide",id=ticket,status=status,reason=reason)["row"]
+        return {"ticket":updated["id"],"status":updated["status"]}
+
+def operator_page():
+    html=(HERE/"index.html").read_text()
+    html=html.replace("</style>",OP_CSS+"</style>")
+    html=html.replace("Operação comercial · Consulta","Operação comercial · Disponibilidade")
+    html=html.replace("Consulta somente leitura","Solicitações à supervisão")
+    html=html.replace("Períodos idênticos agrupados; cada unidade representa um bloqueio.","Clique em uma data ou em Solicitar. Pedidos pendentes aguardam a gestão.")
+    html=html.replace("<th>Disponíveis</th>","<th>Disponíveis</th><th>Em análise</th><th>Solicitação</th>")
+    html=html.replace("filtered.map(r=>'<tr>","filtered.map((r,i)=>'<tr>")
+    html=html.replace("<td><strong>'+fmt(r.checkIn)+'</strong></td>","<td><button class=\"date-link\" data-request=\"'+i+'\" '+(r.requestable<1?'disabled':'')+'>'+fmt(r.checkIn)+'</button></td>")
+    html=html.replace("<td><span class=\"qty\">'+r.quantity+'</span></td></tr>","<td><span class=\"qty\">'+r.quantity+'</span></td><td>'+r.pending+'</td><td>'+requestButton(r,i)+'</td></tr>")
+    html=html.replace("filtered.map(r=>'<article","filtered.map((r,i)=>'<article")
+    html=html.replace("<small>'+r.nights+' diária(s)</small></article>","<small>'+r.nights+' diária(s) · '+r.pending+' em análise</small>'+requestButton(r,i)+'</article>")
+    html=html.replace("</main>\n<script>",OP_MODAL+"</main>\n<script>")
+    html=html.replace("refresh();setInterval(refresh,20000);",OP_JS+"\nrefresh();setInterval(refresh,20000);")
+    return html
+
+OP_CSS=".date-link{background:transparent;color:#324977;padding:3px 0;text-decoration:underline;font-weight:800}.request-btn{background:#324977;color:white}.request-btn:disabled{background:#e6ebf1;color:#62748a;opacity:1}dialog{width:min(460px,calc(100% - 30px));border:0;border-radius:18px;padding:24px;color:var(--ink);box-shadow:0 20px 70px #19304b55}dialog::backdrop{background:#172b4d88}dialog h2{margin:0 0 10px}dialog label{margin-top:16px}.modal-actions{display:flex;gap:8px;justify-content:flex-end;margin-top:18px}.receipt{margin:0 0 16px;padding:15px;border:1px solid #c9d9a4;border-radius:12px;background:#f1f8e9;color:#406022;overflow-wrap:anywhere}.request-info{background:#eff5fa;border-radius:10px;padding:13px;margin:12px 0;font-weight:650}"
+OP_MODAL="<div id=\"receipt\" class=\"receipt\" hidden role=\"status\"></div><dialog id=\"requestDialog\"><form id=\"requestForm\"><h2>Solicitar bloqueio</h2><p class=\"hint\">Envie o pedido à gestão. A disponibilidade será confirmada após análise.</p><div id=\"requestInfo\" class=\"request-info\"></div><label for=\"operatorName\">Seu nome completo *</label><input id=\"operatorName\" required minlength=\"2\" maxlength=\"100\" autocomplete=\"name\" placeholder=\"Digite seu nome\"><div id=\"requestError\" class=\"notice error\" hidden role=\"alert\"></div><div class=\"modal-actions\"><button type=\"button\" class=\"secondary\" id=\"requestCancel\">Cancelar</button><button type=\"submit\" class=\"primary\" id=\"requestSubmit\">Enviar solicitação</button></div></form></dialog>"
+OP_JS="\nlet chosen=null, ticket=null;\nfunction requestButton(r,i){return '<button class=\"request-btn\" data-request=\"'+i+'\" '+(r.requestable<1?'disabled':'')+'>'+(r.requestable<1?'Em análise':'Solicitar bloqueio')+'</button>';}\n$('results').addEventListener('click',e=>{const btn=e.target.closest('[data-request]');if(!btn||btn.disabled)return;const r=filtered[Number(btn.dataset.request)];if(!r||r.requestable<1)return;chosen={hotel:r.hotel,checkIn:r.checkIn,checkOut:r.checkOut};ticket=crypto.randomUUID();$('requestInfo').textContent=hotelLabel(r)+' · '+fmt(r.checkIn)+' a '+fmt(r.checkOut)+' · '+r.nights+' diária(s)';$('requestError').hidden=true;$('requestDialog').showModal();$('operatorName').focus();});\n$('requestCancel').onclick=()=>$('requestDialog').close();\n$('requestForm').addEventListener('submit',async e=>{e.preventDefault();if(!chosen)return;const operator=$('operatorName').value.trim();$('requestSubmit').disabled=true;$('requestCancel').disabled=true;$('requestError').hidden=true;try{const r=await fetch('/api/solicitar',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({...chosen,operator,ticket}),signal:AbortSignal.timeout(40000)});const v=await r.json();if(!r.ok)throw Error(v.error||'Não foi possível enviar.');$('requestDialog').close();$('receipt').hidden=false;$('receipt').textContent='Solicitação registrada! Protocolo: '+v.ticket.toUpperCase()+' · Aguardando aprovação da gestão.';$('receipt').scrollIntoView({behavior:'smooth',block:'nearest'});await refresh();}catch(err){$('requestError').textContent=err.message||'Não foi possível enviar. Tente novamente.';$('requestError').hidden=false;}finally{$('requestSubmit').disabled=false;$('requestCancel').disabled=false;}});\n"
+ADMIN_HTML="<!doctype html><html lang=\"pt-BR\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>Gestão de Bloqueios | Lagoa Experience</title><style>\n:root{--navy:#324977;--blue:#0794c4;--green:#9db84e;--line:#dce5ee;--muted:#697a91}*{box-sizing:border-box}body{margin:0;background:#f4f7fb;font:15px system-ui;color:#253650}header{background:white;border-bottom:1px solid var(--line)}.bar,main{max-width:1280px;margin:auto;padding:18px 24px}.bar{display:flex;align-items:center;justify-content:space-between;gap:10px}.brand{display:flex;align-items:center;gap:15px;font-weight:750;color:var(--navy)}img{width:136px;max-height:60px;object-fit:contain}a{color:var(--navy)}.hero{padding:26px;border-radius:16px;background:linear-gradient(110deg,#324977,#086c9d);color:white}.hero h1{margin:0 0 8px;font-size:32px}.hero p{margin:0;color:#e6f3ff}.metrics{display:grid;grid-template-columns:repeat(4,1fr);gap:12px;margin:18px 0}.metric,.panel{background:white;border:1px solid var(--line);border-radius:14px;padding:18px}.metric{border-top:4px solid #0794c4}.metric:first-child{border-top-color:#ef8736}.metric:nth-child(2){border-top-color:#9db84e}.metric b{display:block;font-size:30px;color:var(--navy)}small,.hint{color:var(--muted);font-size:13px}.top{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap}.top h2{margin:0}.filters{display:flex;gap:10px;margin:16px 0;flex-wrap:wrap}input,select,textarea,button{font:inherit}input,select,textarea{border:1px solid #c9d7e5;border-radius:8px;padding:10px;background:white;min-width:0}button{border:0;border-radius:8px;padding:10px 13px;cursor:pointer;font-weight:700;background:#eef3fa;color:var(--navy)}button:disabled{opacity:.5;cursor:default}.approve{background:#476c25;color:white}.reject{background:#fceae7;color:#a63b32}.primary{background:var(--navy);color:white}.list{display:grid;gap:12px}.item{border:1px solid var(--line);border-radius:12px;padding:15px;display:grid;grid-template-columns:minmax(210px,1.1fr) minmax(200px,1fr) minmax(170px,.8fr);align-items:start;gap:14px}.item h3{margin:0 0 5px;font-size:17px;overflow-wrap:anywhere}.item p{margin:4px 0;overflow-wrap:anywhere}.chip{display:inline-block;font-size:12px;font-weight:750;border-radius:6px;padding:5px 8px;background:#e8eef7;color:var(--navy)}.pending{background:#fff0d7;color:#88571c}.approved{background:#e9f3db;color:#487021}.rejected{background:#fdeae6;color:#a33d30}.released{background:#e5f1fa;color:#146492}.actions{display:flex;gap:7px;flex-wrap:wrap;margin-top:10px}.notice{padding:12px 16px;background:#fff0d9;color:#89511e;border-radius:10px;margin:12px 0}.empty{padding:35px;text-align:center;color:var(--muted)}dialog{width:min(500px,calc(100% - 28px));border:0;border-radius:16px;padding:23px;color:#253650}dialog::backdrop{background:#192d4f99}dialog textarea{width:100%;min-height:100px}dialog label{display:block;margin:12px 0 7px}dialog .actions{justify-content:flex-end}footer{margin:16px 0;color:var(--muted);font-size:12px}@media(max-width:750px){main,.bar{padding:12px}.metrics{grid-template-columns:repeat(2,1fr)}.item{grid-template-columns:1fr}.hero h1{font-size:25px}.brand img{width:105px}.filters>*{flex:1}.hero{padding:20px}}\n</style></head><body><header><div class=\"bar\"><div class=\"brand\"><img src=\"/logo.webp\" alt=\"Lagoa\">Gestão de bloqueios</div><a href=\"/\">Painel do operador</a></div></header><main><section class=\"hero\"><h1>Central de solicitações</h1><p>Analise as solicitações dos operadores e controle a disponibilidade em tempo real.</p></section><div class=\"metrics\"><div class=\"metric\"><small>Aguardando análise</small><b id=\"pending\">—</b></div><div class=\"metric\"><small>Aprovadas</small><b id=\"approved\">—</b></div><div class=\"metric\"><small>Recusadas</small><b id=\"rejected\">—</b></div><div class=\"metric\"><small>Liberadas novamente</small><b id=\"released\">—</b></div></div><section class=\"panel\"><div class=\"top\"><div><h2>Solicitações de bloqueio</h2><small id=\"sync\">Carregando...</small></div><button id=\"reload\" class=\"primary\">↻ Atualizar</button></div><p class=\"hint\">A aprovação retira uma unidade do painel imediatamente. Atualize a coluna E da planilha original usando o localizador exibido aqui. A baixa não será contada duas vezes. A plataforma não altera a planilha original.</p><div class=\"filters\"><select id=\"filter\"><option value=\"pending\">Pendentes</option><option value=\"\">Todas</option><option value=\"approved\">Aprovadas</option><option value=\"rejected\">Recusadas</option><option value=\"released\">Liberadas</option></select><input id=\"search\" placeholder=\"Buscar operador, hotel ou protocolo\"><a href=\"https://docs.google.com/spreadsheets/d/1-I2yOlG8rv3kA0Rkr9yXvmUx3QZrgXuJBvzSORyeDh8/edit?gid=869713693\" target=\"_blank\" rel=\"noopener\">Abrir planilha da gestão</a></div><div id=\"error\" class=\"notice\" hidden></div><div id=\"list\" class=\"list\"></div></section><footer>Grupo Lagoa · Área exclusiva da gestão · Atualização automática a cada 20 segundos</footer></main><dialog id=\"decision\"><form id=\"form\"><h2 id=\"decisionTitle\">Analisar solicitação</h2><p id=\"decisionInfo\"></p><label for=\"reason\">Justificativa <span id=\"requiredLabel\"></span></label><textarea id=\"reason\" maxlength=\"500\"></textarea><label id=\"confirmWrap\" hidden><input type=\"checkbox\" id=\"confirmSource\"> Confirmo que o bloqueio já preenchido na planilha pertence a esta solicitação.</label><p class=\"notice\" id=\"decisionError\" hidden></p><div class=\"actions\"><button type=\"button\" id=\"cancel\">Cancelar</button><button type=\"submit\" id=\"submit\" class=\"primary\">Confirmar</button></div></form></dialog><script>\nconst $=x=>document.getElementById(x);let rows=[],sourceOk=false,busy=false,choice=null;const labels={pending:'Pendente',approved:'Aprovada',rejected:'Recusada',released:'Liberada'};const fmt=s=>s?s.split('-').reverse().join('/'):'—';const dt=s=>s?new Date(s).toLocaleString('pt-BR',{timeZone:'America/Sao_Paulo'}):'—';\nfunction node(tag,text,cls){const el=document.createElement(tag);if(text!==undefined)el.textContent=text;if(cls)el.className=cls;return el}\nfunction render(){for(const k of Object.keys(labels))$(k).textContent=rows.filter(r=>r.status===k).length;const s=$('search').value.trim().toLowerCase(),f=$('filter').value;const result=rows.filter(r=>(!f||f===r.status)&&(!s||[r.operator_name,r.hotel,r.id,r.localizer||''].join(' ').toLowerCase().includes(s)));$('list').replaceChildren();if(!result.length){$('list').append(node('div','Nenhuma solicitação neste filtro.','empty'));return}\nfor(const r of result){const item=node('article',undefined,'item'),a=node('div'),b=node('div'),c=node('div');a.append(node('h3',r.operator_name),node('p',r.hotel),node('p',fmt(r.check_in)+' a '+fmt(r.check_out)),node('small','Solicitado em '+dt(r.created_at)));b.append(node('span',labels[r.status], 'chip '+r.status),node('p','Localizador: '+(r.localizer||'Não localizado na origem')),node('small','Protocolo: '+r.id.toUpperCase()));if(r.decided_at)b.append(node('p','Decisão: '+dt(r.decided_at)));if(r.reason)b.append(node('p','Motivo: '+r.reason));if(r.released_at)b.append(node('p','Liberado em: '+dt(r.released_at)));if(r.release_reason)b.append(node('p','Motivo da liberação: '+r.release_reason));\nif(sourceOk&&r.sourceFound)c.append(node('p',r.sourceAvailable?'Coluna E: em branco':'Coluna E: preenchida','hint'));else c.append(node('p','Origem não confirmada','hint'));\nif(r.status==='approved'&&r.sourceAvailable)c.append(node('p','Baixa no painel aplicada. Falta atualizar a planilha.','hint'));\nconst buttons=node('div',undefined,'actions');const add=(name,st,cls)=>{const x=node('button',name,cls);x.onclick=()=>openDecision(r,st);if(st==='approved'&&(!sourceOk||!r.sourceFound))x.disabled=true;buttons.append(x)};\nif(r.status==='pending'){add('Aprovar / baixar','approved','approve');add('Recusar','rejected','reject')}if(r.status==='approved')add('Liberar novamente','released','reject');c.append(buttons);item.append(a,b,c);$('list').append(item)}}\nasync function load(){if(busy)return;busy=true;$('reload').disabled=true;try{const r=await fetch('/admin/api/solicitacoes',{cache:'no-store',signal:AbortSignal.timeout(40000)});const v=await r.json();if(!r.ok)throw Error(v.error||'Falha de conexão');rows=v.rows;sourceOk=v.sourceOk;$('sync').textContent='Última consulta: '+dt(new Date().toISOString());$('error').hidden=sourceOk;$('error').textContent='A planilha original está indisponível. Aprovações bloqueadas até a conexão ser restabelecida.';render()}catch(e){rows=[];sourceOk=false;render();$('error').hidden=false;$('error').textContent=e.message;$('sync').textContent='Sem dados confirmados'}finally{busy=false;$('reload').disabled=false}}\nfunction openDecision(r,st){choice={r,st};$('decisionTitle').textContent=({approved:'Aprovar e retirar bloqueio',rejected:'Recusar solicitação',released:'Liberar bloqueio novamente'})[st];$('decisionInfo').textContent=r.operator_name+' · '+r.hotel+' · '+fmt(r.check_in)+' a '+fmt(r.check_out)+(st==='released'?' · Só voltará ao painel se a coluna E estiver em branco.':'');$('reason').value='';$('reason').required=st!=='approved';$('requiredLabel').textContent=st==='approved'?'(opcional)':'(obrigatória)';$('confirmWrap').hidden=!(st==='approved'&&r.sourceAvailable===false);$('confirmSource').checked=false;$('decisionError').hidden=true;$('decision').showModal()}\n$('form').onsubmit=async e=>{e.preventDefault();if(!choice)return;$('submit').disabled=true;$('cancel').disabled=true;try{const r=await fetch('/admin/api/decidir',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({ticket:choice.r.id,status:choice.st,reason:$('reason').value.trim(),confirmSource:$('confirmSource').checked}),signal:AbortSignal.timeout(40000)});const v=await r.json();if(!r.ok)throw Error(v.error);$('decision').close();await load()}catch(e){$('decisionError').hidden=false;$('decisionError').textContent=e.message||'Não foi possível concluir'}finally{$('submit').disabled=false;$('cancel').disabled=false}};\n$('cancel').onclick=()=>$('decision').close();$('filter').onchange=render;$('search').oninput=render;$('reload').onclick=load;load();setInterval(load,20000);\n</script></body></html>"
 
 class Handler(BaseHTTPRequestHandler):
-    def log_message(self,format,*args):
-        pass
+    def log_message(self,format,*args): pass
     def send(self,code,body,ctype="text/plain; charset=utf-8",extra=None):
         if isinstance(body,str): body=body.encode()
         self.send_response(code)
@@ -78,17 +187,57 @@ class Handler(BaseHTTPRequestHandler):
         for k,v in (extra or {}).items(): self.send_header(k,v)
         self.end_headers()
         self.wfile.write(body)
+    def sendjson(self,status,body): self.send(status,json.dumps(body,ensure_ascii=False),"application/json; charset=utf-8")
+    def admin_auth(self):
+        if not ADMIN_PASSWORD: return False
+        try:
+            header=self.headers.get("Authorization","")
+            if not header.startswith("Basic "): return False
+            value=base64.b64decode(header[6:],validate=True)
+            return hmac.compare_digest(value,(ADMIN_USER+":"+ADMIN_PASSWORD).encode())
+        except Exception: return False
+    def guard(self):
+        if self.admin_auth(): return True
+        self.send(401,"Acesso exclusivo da gestão.",extra={"WWW-Authenticate":'Basic realm="Gestão Lagoa", charset="UTF-8"'})
+        return False
+    def getbody(self):
+        try:
+            n=int(self.headers.get("Content-Length","0"))
+            if not 0<n<=8192 or self.headers.get("Content-Type","").split(";")[0]!="application/json": raise ValueError()
+            origin=self.headers.get("Origin")
+            if origin and origin!="https://lagoa-central-bloqueios.onrender.com": raise ValueError()
+            value=json.loads(self.rfile.read(n))
+            if not isinstance(value,dict): raise ValueError()
+            return value
+        except Exception: raise AppError(400,"Solicitação inválida.")
     def do_GET(self):
         path=urllib.parse.urlsplit(self.path).path
-        if path=="/health": return self.send(200,"ok")
-        if path=="/api/disponibilidade":
-            try: return self.send(200,json.dumps(load(),ensure_ascii=False),"application/json; charset=utf-8")
-            except Exception: return self.send(503,json.dumps({"error":"Não foi possível consultar a planilha. Tente novamente."},ensure_ascii=False),"application/json; charset=utf-8")
-        if path=="/logo.webp":
-            try: return self.send(200,base64.b64decode((HERE/"logo.b64").read_text()),"image/webp")
-            except Exception: return self.send(404,"")
-        if path=="/": return self.send(200,(HERE/"index.html").read_bytes(),"text/html; charset=utf-8")
-        return self.send(404,"Página não encontrada")
+        try:
+            if path=="/health": return self.send(200,"ok")
+            if path=="/admin": return self.send(302,"",extra={"Location":"/admin/"})
+            if path=="/admin/":
+                if self.guard(): return self.send(200,ADMIN_HTML,"text/html; charset=utf-8")
+                return
+            if path=="/admin/api/solicitacoes":
+                if self.guard(): return self.sendjson(200,admin_list())
+                return
+            if path=="/api/disponibilidade": return self.sendjson(200,availability())
+            if path=="/logo.webp":
+                return self.send(200,base64.b64decode((HERE/"logo.b64").read_text()),"image/webp")
+            if path=="/": return self.send(200,operator_page(),"text/html; charset=utf-8")
+            return self.send(404,"Página não encontrada")
+        except AppError as e: return self.sendjson(e.status,{"error":e.message})
+        except Exception: return self.sendjson(503,{"error":"Não foi possível atualizar a disponibilidade."})
+    def do_POST(self):
+        path=urllib.parse.urlsplit(self.path).path
+        try:
+            if path=="/api/solicitar": return self.sendjson(201,submit(self.getbody()))
+            if path=="/admin/api/decidir":
+                if self.guard(): return self.sendjson(200,admin_decide(self.getbody()))
+                return
+            return self.send(404,"Página não encontrada")
+        except AppError as e: return self.sendjson(e.status,{"error":e.message})
+        except Exception: return self.sendjson(503,{"error":"Não foi possível concluir. Atualize e tente novamente."})
 
 if __name__=="__main__":
     ThreadingHTTPServer(("0.0.0.0",int(os.environ.get("PORT","10000"))),Handler).serve_forever()
