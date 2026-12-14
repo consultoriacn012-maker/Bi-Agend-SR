@@ -1,4 +1,4 @@
-import os, csv, io, json, hmac, hashlib, base64, time, urllib.request, urllib.parse, threading
+import os, csv, io, json, base64, time, urllib.request, urllib.parse, threading
 from datetime import datetime, date
 from zoneinfo import ZoneInfo
 from collections import Counter
@@ -10,7 +10,6 @@ TZ = ZoneInfo("America/Sao_Paulo")
 SHEET_ID = os.environ.get("SHEET_ID","")
 GID = os.environ.get("SHEET_GID","")
 TAB = os.environ.get("SHEET_TAB","BLOQUEIO ")
-PASSWORD = os.environ.get("OPERATOR_PASSWORD","")
 GOOGLE_JSON = os.environ.get("GOOGLE_SERVICE_ACCOUNT_JSON","")
 LOCK = threading.Lock()
 CACHE = {"at":0, "data":None}
@@ -79,19 +78,9 @@ class Handler(BaseHTTPRequestHandler):
         for k,v in (extra or {}).items(): self.send_header(k,v)
         self.end_headers()
         self.wfile.write(body)
-    def auth(self):
-        if not PASSWORD: return False
-        try:
-            auth=self.headers.get("Authorization","")
-            if not auth.startswith("Basic "): return False
-            val=base64.b64decode(auth[6:],validate=True).decode("utf-8")
-            return hmac.compare_digest(val.encode(),("operador:"+PASSWORD).encode())
-        except Exception: return False
     def do_GET(self):
         path=urllib.parse.urlsplit(self.path).path
         if path=="/health": return self.send(200,"ok")
-        if not PASSWORD: return self.send(503,"Acesso ainda não configurado.")
-        if not self.auth(): return self.send(401,"Informe o acesso da equipe.",extra={"WWW-Authenticate":'Basic realm="Lagoa Experience", charset="UTF-8"'})
         if path=="/api/disponibilidade":
             try: return self.send(200,json.dumps(load(),ensure_ascii=False),"application/json; charset=utf-8")
             except Exception: return self.send(503,json.dumps({"error":"Não foi possível consultar a planilha. Tente novamente."},ensure_ascii=False),"application/json; charset=utf-8")
