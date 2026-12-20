@@ -391,5 +391,16 @@ class Handler(BaseHTTPRequestHandler):
         except AppError as e: return self.sendjson(e.status,{"error":e.message})
         except Exception: return self.sendjson(503,{"error":"Não foi possível concluir. Atualize e tente novamente."})
 
+def retry_configured_ticket():
+    ticket=os.environ.get("SHEET_RETRY_TICKET_ON_START","").strip()
+    if not ticket: return
+    try:
+        result=retry_sheet({"ticket":ticket})
+        print("Reprocessamento configurado: "+("confirmado" if result["ok"] else "pendente: "+result["message"]),flush=True)
+    except Exception as exc:
+        print("Reprocessamento configurado não concluído: "+type(exc).__name__,flush=True)
+
 if __name__=="__main__":
+    if os.environ.get("SHEET_RETRY_TICKET_ON_START"):
+        threading.Thread(target=retry_configured_ticket,daemon=True).start()
     ThreadingHTTPServer(("0.0.0.0",int(os.environ.get("PORT","10000"))),Handler).serve_forever()
