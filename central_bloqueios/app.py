@@ -151,6 +151,7 @@ def same_status(a,b):
 def sync_sheet(row):
     if not GOOGLE_JSON:
         return {"ok":False,"message":"Gravação automática não configurada. A gestão precisa autorizar a conta de serviço do Google."}
+    stage="credencial"
     try:
         from google.oauth2.service_account import Credentials
         from google.auth.transport.requests import AuthorizedSession
@@ -158,6 +159,7 @@ def sync_sheet(row):
         session=AuthorizedSession(creds)
         root="https://sheets.googleapis.com/v4/spreadsheets/"+urllib.parse.quote(SHEET_ID,safe="")
         # Match the immutable request key again against the current sheet before each write.
+        stage="localizar"
         source,_=slots(force=True)
         slot=source.get(row["slot_key"])
         if not slot or (row.get("uh_type") and row["uh_type"]!=slot["uhType"]):
@@ -178,7 +180,8 @@ def sync_sheet(row):
         serial=(used-date(1899,12,30)).days
         # Read the exact row using the numeric sheet ID, including formulas; never overwrite formulas.
         n=cell["row"]; end=max(cell["statusIndex"],cell["dateIndex"])+1
-        rr=session.post(root+"/getByDataFilter",json={"dataFilters":[{"gridRange":{"sheetId":int(GID),"startRowIndex":n-1,"endRowIndex":n,"startColumnIndex":0,"endColumnIndex":max(end,26)}}],"includeGridData":True},params={"fields":"sheets(properties(sheetId,title),data(startRow,startColumn,rowData(values(userEnteredValue,formattedValue))) )".replace(" ","")},timeout=12)
+        stage="conferir linha"
+        rr=session.post(root+":getByDataFilter",json={"dataFilters":[{"gridRange":{"sheetId":int(GID),"startRowIndex":n-1,"endRowIndex":n,"startColumnIndex":0,"endColumnIndex":max(end,26)}}],"includeGridData":True},params={"fields":"sheets(properties(sheetId,title),data(startRow,startColumn,rowData(values(userEnteredValue,formattedValue))) )".replace(" ","")},timeout=12)
         rr.raise_for_status()
         sheet=rr.json()["sheets"][0]
         if sheet["properties"]["title"]!=TAB: raise ValueError("tab")
@@ -205,17 +208,24 @@ def sync_sheet(row):
                 fields+=",userEnteredFormat.numberFormat"
             updates.append({"updateCells":{"start":{"sheetId":int(GID),"rowIndex":n-1,"columnIndex":idx},"rows":[{"values":[data]}],"fields":fields}})
         if updates:
+            stage="gravar"
             response=session.post(root+":batchUpdate",json={"requests":updates},timeout=15)
             response.raise_for_status()
         with LOCK: SOURCE_CACHE.update(at=0,slots=None)
+        stage="validar gravação"
         checked,_=slots(force=True)
         v=checked.get(row["slot_key"],{}).get("sourceCells",[])
         if len(v)==1 and same_status(v[0]["status"],desired) and v[0]["useDate"]:
+            print("Google Sheets sync confirmado",flush=True)
             return {"ok":True,"message":"Status e data de uso registrados e conferidos na planilha."}
         return {"ok":False,"message":"A gravação não pôde ser confirmada. Verifique a planilha antes de reprocessar."}
-    except Exception:
+    except Exception as exc:
         with LOCK: SOURCE_CACHE.update(at=0,slots=None)
-        return {"ok":False,"message":"Falha na integração Google Sheets. Confira as permissões e a planilha antes de reprocessar."}
+        response=getattr(exc,"response",None)
+        code=getattr(response,"status_code",None)
+        print("Google Sheets sync falhou; etapa="+stage+"; tipo="+type(exc).__name__+"; HTTP="+str(code),flush=True)
+        reason={400:"Solicitação inválida para o Google",401:"Credencial não autorizada",403:"Permissão de escrita ou API não habilitada",404:"Planilha ou rota não encontrada",429:"Limite de requisições do Google"}.get(code,"Erro de integração")
+        return {"ok":False,"message":reason+" na etapa "+stage+". Confira a origem e tente sincronizar novamente."}
 
 def retry_sheet(b):
     ticket=str(b.get("ticket","")).lower()
