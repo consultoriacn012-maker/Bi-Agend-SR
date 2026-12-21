@@ -577,8 +577,78 @@ def undo_configured_test():
     except Exception as exc:
         print("Estorno do teste pendente: "+type(exc).__name__,flush=True)
 
+def run_configured_sync_test():
+    ticket=os.environ.get("SYNC_TEST_TICKET","").strip()
+    if not UUID_RE.fullmatch(ticket): return
+    with API_LOCK:
+        try:
+            history=api("list",active=False)["rows"]
+            if any(r["id"]==ticket for r in history):
+                print("Teste integral: protocolo já utilizado; não repetir",flush=True)
+                return
+            source,invalid=slots(force=True)
+            counts=Counter(audit_request(r,source.get(r["slot_key"]),True)["state"] for r in history if r["status"]=="approved")
+            print("Auditoria aprovações ativas: "+json.dumps(dict(counts),ensure_ascii=False),flush=True)
+            matches=[(k,v) for k,v in source.items() if v["localizer"]=="739553" and v["checkIn"]=="2026-12-23" and v["checkOut"]=="2026-12-28" and v["hotel"]=="LAGOA JARDINS" and v["uhType"]=="2Q"]
+            if len(matches)!=1: raise RuntimeError("unidade não localizada")
+            key,slot=matches[0]
+            if not slot["available"] or len(slot["sourceCells"])!=1 or any(r["slot_key"]==key for r in history if r["status"] in ("pending","approved")):
+                print("Teste integral cancelado: unidade não está livre",flush=True)
+                return
+            if date.fromisoformat(slot["checkIn"])<datetime.now(TZ).date(): raise RuntimeError("período expirado")
+            name="TESTE SINCRONIZACAO"
+            def verify(state,expected_status,expected_g,expected_h):
+                all_rows=api("list",active=False)["rows"]
+                row=next(r for r in all_rows if r["id"]==ticket)
+                if not row["is_test"] or (row["status"],row.get("sale_state"))!=state: raise RuntimeError("estado do banco divergente")
+                live,_=slots(force=True)
+                cell=live[key]["sourceCells"][0]
+                if (cell["status"],cell["requestDate"],cell["saleDate"])!=(expected_status,expected_g,expected_h): raise RuntimeError("campos F/G/H divergentes")
+                return row
+            def require_sync(result):
+                if not result.get("sheetSync",{}).get("ok"): raise RuntimeError("sincronização não confirmada")
+            created=api("create",row={"id":ticket,"slot_key":key,"operator_name":name,"hotel":slot["hotel"],"check_in":slot["checkIn"],"check_out":slot["checkOut"],"uh_type":slot["uhType"],"is_test":True})["row"]
+            if not created.get("is_test"): raise RuntimeError("teste sem classificação")
+            day=event_day(created["created_at"]).strftime("%d/%m/%Y")
+            verify(("pending",None),"","","")
+            print("Teste integral 1/5: solicitação registrada, F/G/H vazios",flush=True)
+            require_sync(admin_decide({"ticket":ticket,"status":"approved","reason":"Teste controlado de sincronização"}))
+            verify(("approved","awaiting"),name+"/Aguardando Venda",day,"")
+            print("Teste integral 2/5: aprovação, F/G preenchidas e H vazia",flush=True)
+            sale_report({"ticket":ticket,"operator":name})
+            verify(("approved","reported"),name+"/Aguardando Venda",day,"")
+            today=datetime.now(TZ).date()
+            require_sync(admin_sale({"ticket":ticket,"state":"sold","saleDate":today.isoformat(),"note":"Venda de teste controlado"}))
+            verify(("approved","sold"),name+"/Venda Efetuada",day,today.strftime("%d/%m/%Y"))
+            print("Teste integral 3/5: venda informada e confirmada, F/G/H corretas",flush=True)
+            require_sync(reverse_confirmed_sale(ticket,"Estorno de teste de sincronização"))
+            verify(("approved","awaiting"),name+"/Aguardando Venda",day,"")
+            print("Teste integral 4/5: estorno, H limpa e G preservada",flush=True)
+            require_sync(admin_decide({"ticket":ticket,"status":"released","reason":"Encerramento do teste de sincronização"}))
+            final=verify(("released","awaiting"),"","","")
+            live,_=slots(force=True)
+            assert live[key]["available"] and not any(r["slot_key"]==key for r in active_requests())
+            assert len(final.get("sale_reversals") or [])==1
+            print("Teste integral 5/5: liberação, F/G/H vazias, unidade disponível e histórico preservado",flush=True)
+        except Exception as exc:
+            print("Teste integral falhou: "+type(exc).__name__,flush=True)
+            # Only clean the dedicated test ticket. Never modify a real request.
+            try:
+                row=next((r for r in active_requests() if r["id"]==ticket and r.get("is_test") and r["operator_name"]=="TESTE SINCRONIZACAO"),None)
+                if row:
+                    if row["status"]=="pending":
+                        admin_decide({"ticket":ticket,"status":"rejected","reason":"Limpeza após teste incompleto"})
+                    elif row["status"]=="approved":
+                        if row.get("sale_state")=="sold": reverse_confirmed_sale(ticket,"Limpeza após teste incompleto")
+                        admin_decide({"ticket":ticket,"status":"released","reason":"Limpeza após teste incompleto"})
+                    print("Teste integral: limpeza de contingência concluída",flush=True)
+            except Exception as cleanup:
+                print("Teste integral: limpeza pendente; "+type(cleanup).__name__,flush=True)
+
 if __name__=="__main__":
     threading.Thread(target=verify_three_columns,daemon=True).start()
+    if os.environ.get("SYNC_TEST_TICKET"):
+        threading.Thread(target=run_configured_sync_test,daemon=True).start()
     if os.environ.get("UNDO_TEST_TICKET"):
         threading.Thread(target=undo_configured_test,daemon=True).start()
     ThreadingHTTPServer(("0.0.0.0",int(os.environ.get("PORT","10000"))),Handler).serve_forever()
